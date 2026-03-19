@@ -2,10 +2,8 @@ llvm-19.1.7.tar.gz.aa filter=lfs diff=lfs merge=lfs -text
 llvm-19.1.7.tar.gz.ab filter=lfs diff=lfs merge=lfs -text
 llvm-19.1.7.tar.gz.ac filter=lfs diff=lfs merge=lfs -text
 llvm-19.1.7.tar.gz.ad filter=lfs diff=lfs merge=lfs -text
-
 libcxx/src/**/*.cpp     merge=libcxx-reformat
 libcxx/include/**/*.h   merge=libcxx-reformat
-
 # Explicitly handle files with no extension
 libcxx/include/__availability               merge=libcxx-reformat
 libcxx/include/__bit_reference              merge=libcxx-reformat
@@ -145,3 +143,11 @@ libcxx/include/valarray                     merge=libcxx-reformat
 libcxx/include/variant                      merge=libcxx-reformat
 libcxx/include/vector                       merge=libcxx-reformat
 libcxx/include/version                      merge=libcxx-reformat
+.git/objects/pack/pack-4340695549a11f7a9fce71c6c586dbc5731ebcbb.pack filter=lfs diff=lfs merge=lfs -text
+.git/objects/pack/pack-4340695549a11f7a9fce71c6c586dbc5731ebcbb.rev filter=lfs diff=lfs merge=lfs -text
+clang-tools-extra/clangd/quality/model/forest.json filter=lfs diff=lfs merge=lfs -text
+compiler-rt/test/builtins/Unit/udivmodti4_test.c filter=lfs diff=lfs merge=lfs -text
+libc/src/__support/ryu_long_double_constants.h filter=lfs diff=lfs merge=lfs -text
+llvm/test/CodeGen/AMDGPU/amdgcn.bitcast.1024bit.ll filter=lfs diff=lfs merge=lfs -text
+.git/index filter=lfs diff=lfs merge=lfs -text
+.git/objects/pack/pack-4340695549a11f7a9fce71c6c586dbc5731ebcbb.idx filter=lfs diff=lfs merge=lfs -text
