@@ -71,6 +71,7 @@ add_unittest(ClangdUnitTests ClangdTests
   ParsedASTTests.cpp
   PathMappingTests.cpp
   PreambleTests.cpp
+  PrebuiltIndexStoreTests.cpp
   PrintASTTests.cpp
   ProjectAwareIndexTests.cpp
   QualityTests.cpp
