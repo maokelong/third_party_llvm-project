@@ -910,6 +910,13 @@ clangd accepts flags on the commandline, and in the CLANGD_FLAGS environment var
 #if CLANGD_ENABLE_REMOTE
   if (!RemoteIndexAddress.empty())
     ++ExternalIndexSources;
+#endif
+  if (ExternalIndexSources > 1) {
+    llvm::errs() << "--index-file, --index-store, and --remote-index-address "
+                    "are mutually exclusive.\n";
+    return 1;
+  }
+#if CLANGD_ENABLE_REMOTE
   if (RemoteIndexAddress.empty() != ProjectRoot.empty()) {
     llvm::errs() << "remote-index-address and project-path have to be "
                     "specified at the same time.";
@@ -918,11 +925,6 @@ clangd accepts flags on the commandline, and in the CLANGD_FLAGS environment var
   if (!RemoteIndexAddress.empty())
     log("Connecting to remote index at {0}", RemoteIndexAddress);
 #endif
-  if (ExternalIndexSources > 1) {
-    llvm::errs() << "--index-file, --index-store, and --remote-index-address "
-                    "are mutually exclusive.\n";
-    return 1;
-  }
   Opts.BackgroundIndex = EnableBackgroundIndex;
   Opts.BackgroundIndexPriority = BackgroundIndexPriority;
   Opts.ReferencesLimit = ReferencesLimit;
