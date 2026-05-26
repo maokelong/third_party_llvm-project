@@ -38,6 +38,19 @@ std::string pathInStore(llvm::StringRef StorePath, llvm::StringRef Relative) {
 
 uint64_t countRefs(const RefSlab *Refs) { return Refs ? Refs->numRefs() : 0; }
 
+llvm::Expected<uint64_t> getCount(const llvm::json::Object &Manifest,
+                                  llvm::StringRef Field) {
+  auto Count = Manifest.getInteger(Field);
+  if (!Count)
+    return storeError(llvm::Twine("prebuilt index store manifest is missing ") +
+                      Field + " count");
+  if (*Count < 0)
+    return storeError(
+        llvm::Twine("prebuilt index store manifest has negative ") + Field +
+        " count");
+  return static_cast<uint64_t>(*Count);
+}
+
 llvm::Expected<llvm::json::Object> readManifest(llvm::StringRef StorePath) {
   auto ManifestPath = pathInStore(StorePath, "manifest.json");
   auto Buffer = llvm::MemoryBuffer::getFile(ManifestPath);
@@ -76,16 +89,26 @@ metadataFromManifest(llvm::json::Object Manifest) {
         "prebuilt index store definition encoding is unsupported");
 
   auto Path = Definition->getString("path");
-  if (!Path || Path->empty())
-    return storeError("prebuilt index store definition path is missing");
+  if (!Path || *Path != DefinitionRelativePath)
+    return storeError("prebuilt index store definition path is unsupported");
+
+  auto SymbolCount = getCount(Manifest, "symbols");
+  if (!SymbolCount)
+    return SymbolCount.takeError();
+  auto RefCount = getCount(Manifest, "refs");
+  if (!RefCount)
+    return RefCount.takeError();
+  auto RelationCount = getCount(Manifest, "relations");
+  if (!RelationCount)
+    return RelationCount.takeError();
 
   PrebuiltIndexStoreMetadata Result;
   Result.FormatVersion = *Version;
   Result.DefinitionEncoding = Encoding->str();
   Result.DefinitionPath = Path->str();
-  Result.SymbolCount = Manifest.getInteger("symbols").value_or(0);
-  Result.RefCount = Manifest.getInteger("refs").value_or(0);
-  Result.RelationCount = Manifest.getInteger("relations").value_or(0);
+  Result.SymbolCount = *SymbolCount;
+  Result.RefCount = *RefCount;
+  Result.RelationCount = *RelationCount;
   return Result;
 }
 

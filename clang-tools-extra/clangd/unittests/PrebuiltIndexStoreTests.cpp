@@ -13,6 +13,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/raw_ostream.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -40,11 +41,37 @@ void assertNoError(llvm::Error Err) {
     FAIL() << llvm::toString(std::move(Err));
 }
 
+void writeManifest(llvm::StringRef StorePath, llvm::StringRef Manifest) {
+  llvm::SmallString<256> ManifestPath(StorePath);
+  llvm::sys::path::append(ManifestPath, "manifest.json");
+
+  std::error_code EC;
+  llvm::raw_fd_ostream OS(ManifestPath, EC);
+  ASSERT_FALSE(EC) << EC.message();
+  OS << Manifest;
+}
+
+std::string manifestWithDefinitionPath(llvm::StringRef Path) {
+  return R"json({
+    "format": "clangd-prebuilt-index-store",
+    "version": 1,
+    "definition": {
+      "encoding": "riff-index-file-v17",
+      "path": ")json" +
+         Path.str() +
+         R"json("
+    },
+    "symbols": 3,
+    "refs": 1,
+    "relations": 1
+  })json";
+}
+
 class TempStore {
 public:
   TempStore() {
-    EXPECT_FALSE(llvm::sys::fs::createUniqueDirectory("prebuilt-index-store",
-                                                      Path));
+    EXPECT_FALSE(
+        llvm::sys::fs::createUniqueDirectory("prebuilt-index-store", Path));
   }
 
   ~TempStore() { llvm::sys::fs::remove_directories(Path); }
@@ -115,9 +142,8 @@ TEST(PrebuiltIndexStoreTest, RoundTripLookupRefsAndRelations) {
   RefsReq.IDs.insert(TargetID);
   RefsReq.Filter = RefKind::Definition;
   std::vector<Ref> FoundRefs;
-  EXPECT_FALSE(Loaded->refs(RefsReq, [&](const Ref &R) {
-    FoundRefs.push_back(R);
-  }));
+  EXPECT_FALSE(
+      Loaded->refs(RefsReq, [&](const Ref &R) { FoundRefs.push_back(R); }));
   ASSERT_THAT(FoundRefs, SizeIs(1));
   EXPECT_EQ(llvm::StringRef(FoundRefs.front().Location.FileURI),
             "file:///project/target.cc");
@@ -150,6 +176,63 @@ TEST(PrebuiltIndexStoreTest, MissingManifestIsRejected) {
   auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
   EXPECT_ERROR(Metadata);
   EXPECT_FALSE(loadPrebuiltIndexStore(Store.str(), SymbolOrigin::Static));
+}
+
+TEST(PrebuiltIndexStoreTest, RejectsUnexpectedDefinitionPaths) {
+  const char *Paths[] = {
+      "/tmp/index.riff",
+      "../definition/index.riff",
+      "other/index.riff",
+  };
+  for (llvm::StringRef Path : Paths) {
+    TempStore Store;
+    writeManifest(Store.str(), manifestWithDefinitionPath(Path));
+    auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
+    EXPECT_ERROR(Metadata);
+  }
+}
+
+TEST(PrebuiltIndexStoreTest, RejectsInvalidManifestCounts) {
+  const char *Manifests[] = {
+      R"json({
+        "format": "clangd-prebuilt-index-store",
+        "version": 1,
+        "definition": {
+          "encoding": "riff-index-file-v17",
+          "path": "definition/index.riff"
+        },
+        "refs": 1,
+        "relations": 1
+      })json",
+      R"json({
+        "format": "clangd-prebuilt-index-store",
+        "version": 1,
+        "definition": {
+          "encoding": "riff-index-file-v17",
+          "path": "definition/index.riff"
+        },
+        "symbols": 3,
+        "refs": -1,
+        "relations": 1
+      })json",
+      R"json({
+        "format": "clangd-prebuilt-index-store",
+        "version": 1,
+        "definition": {
+          "encoding": "riff-index-file-v17",
+          "path": "definition/index.riff"
+        },
+        "symbols": 3,
+        "refs": 1,
+        "relations": "many"
+      })json",
+  };
+  for (llvm::StringRef Manifest : Manifests) {
+    TempStore Store;
+    writeManifest(Store.str(), Manifest);
+    auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
+    EXPECT_ERROR(Metadata);
+  }
 }
 
 } // namespace
