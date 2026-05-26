@@ -16,9 +16,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include <limits>
 
-using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 using ::testing::SizeIs;
 
@@ -74,8 +72,8 @@ std::string manifestWithDefinitionPath(llvm::StringRef Path) {
          R"json("
     },
     "symbols": 3,
-    "refs": 1,
-    "relations": 1
+    "refs": 0,
+    "relations": 0
   })json";
 }
 
@@ -128,7 +126,7 @@ IndexFileIn sampleIndex() {
   return Data;
 }
 
-TEST(PrebuiltIndexStoreTest, RoundTripLookupRefsAndRelations) {
+TEST(PrebuiltIndexStoreTest, LoadsDefinitionLayerForLookupOnly) {
   TempStore Store;
   IndexFileIn Data = sampleIndex();
 
@@ -156,9 +154,7 @@ TEST(PrebuiltIndexStoreTest, RoundTripLookupRefsAndRelations) {
   std::vector<Ref> FoundRefs;
   EXPECT_FALSE(
       Loaded->refs(RefsReq, [&](const Ref &R) { FoundRefs.push_back(R); }));
-  ASSERT_THAT(FoundRefs, SizeIs(1));
-  EXPECT_EQ(llvm::StringRef(FoundRefs.front().Location.FileURI),
-            "file:///project/target.cc");
+  EXPECT_THAT(FoundRefs, IsEmpty());
 
   RelationsRequest RelationsReq;
   RelationsReq.Subjects.insert(BaseID);
@@ -167,7 +163,15 @@ TEST(PrebuiltIndexStoreTest, RoundTripLookupRefsAndRelations) {
   Loaded->relations(RelationsReq, [&](const SymbolID &, const Symbol &Object) {
     RelationObjects.push_back(getQualifiedName(Object));
   });
-  EXPECT_THAT(RelationObjects, ElementsAre("ns::Derived"));
+  EXPECT_THAT(RelationObjects, IsEmpty());
+
+  FuzzyFindRequest FuzzyReq;
+  FuzzyReq.Query = "target";
+  FuzzyReq.AnyScope = true;
+  std::vector<Symbol> FuzzyMatches;
+  EXPECT_FALSE(Loaded->fuzzyFind(
+      FuzzyReq, [&](const Symbol &S) { FuzzyMatches.push_back(S); }));
+  EXPECT_THAT(FuzzyMatches, IsEmpty());
 }
 
 TEST(PrebuiltIndexStoreTest, WritesAndReadsManifestMetadata) {
@@ -180,8 +184,8 @@ TEST(PrebuiltIndexStoreTest, WritesAndReadsManifestMetadata) {
   EXPECT_EQ(Metadata->DefinitionEncoding, "riff-index-file-v17");
   EXPECT_EQ(Metadata->DefinitionPath, "definition/index.riff");
   EXPECT_EQ(Metadata->SymbolCount, 3u);
-  EXPECT_EQ(Metadata->RefCount, 1u);
-  EXPECT_EQ(Metadata->RelationCount, 1u);
+  EXPECT_EQ(Metadata->RefCount, 0u);
+  EXPECT_EQ(Metadata->RelationCount, 0u);
 }
 
 TEST(PrebuiltIndexStoreTest, MissingManifestIsRejected) {
@@ -201,11 +205,11 @@ TEST(PrebuiltIndexStoreTest, RejectsInvalidWriteInputs) {
 
   IndexFileIn MissingRefs = sampleIndex();
   MissingRefs.Refs.reset();
-  expectError(writePrebuiltIndexStore(Store.str(), MissingRefs));
+  assertNoError(writePrebuiltIndexStore(Store.str(), MissingRefs));
 
   IndexFileIn MissingRelations = sampleIndex();
   MissingRelations.Relations.reset();
-  expectError(writePrebuiltIndexStore(Store.str(), MissingRelations));
+  assertNoError(writePrebuiltIndexStore(Store.str(), MissingRelations));
 }
 
 TEST(PrebuiltIndexStoreTest, RejectsUnexpectedDefinitionPaths) {
@@ -220,27 +224,6 @@ TEST(PrebuiltIndexStoreTest, RejectsUnexpectedDefinitionPaths) {
     auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
     EXPECT_ERROR(Metadata);
   }
-}
-
-TEST(PrebuiltIndexStoreTest, ReadsUint64ManifestCounts) {
-  TempStore Store;
-  writeManifest(Store.str(), R"json({
-    "format": "clangd-prebuilt-index-store",
-    "version": 1,
-    "definition": {
-      "encoding": "riff-index-file-v17",
-      "path": "definition/index.riff"
-    },
-    "symbols": 18446744073709551615,
-    "refs": 9223372036854775808,
-    "relations": 0
-  })json");
-
-  auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
-  ASSERT_TRUE(bool(Metadata)) << llvm::toString(Metadata.takeError());
-  EXPECT_EQ(Metadata->SymbolCount, std::numeric_limits<uint64_t>::max());
-  EXPECT_EQ(Metadata->RefCount, uint64_t{9223372036854775808ULL});
-  EXPECT_EQ(Metadata->RelationCount, 0u);
 }
 
 TEST(PrebuiltIndexStoreTest, RejectsInvalidManifestCounts) {
@@ -284,6 +267,58 @@ TEST(PrebuiltIndexStoreTest, RejectsInvalidManifestCounts) {
     auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
     EXPECT_ERROR(Metadata);
   }
+}
+
+TEST(PrebuiltIndexStoreTest, RejectsUnsupportedNonzeroDefinitionCounts) {
+  const char *Manifests[] = {
+      R"json({
+        "format": "clangd-prebuilt-index-store",
+        "version": 1,
+        "definition": {
+          "encoding": "riff-index-file-v17",
+          "path": "definition/index.riff"
+        },
+        "symbols": 3,
+        "refs": 1,
+        "relations": 0
+      })json",
+      R"json({
+        "format": "clangd-prebuilt-index-store",
+        "version": 1,
+        "definition": {
+          "encoding": "riff-index-file-v17",
+          "path": "definition/index.riff"
+        },
+        "symbols": 3,
+        "refs": 0,
+        "relations": 1
+      })json",
+  };
+  for (llvm::StringRef Manifest : Manifests) {
+    TempStore Store;
+    writeManifest(Store.str(), Manifest);
+    auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
+    EXPECT_ERROR(Metadata);
+    EXPECT_FALSE(loadPrebuiltIndexStore(Store.str(), SymbolOrigin::Static));
+  }
+}
+
+TEST(PrebuiltIndexStoreTest, LoadRejectsManifestPayloadSymbolCountMismatch) {
+  TempStore Store;
+  assertNoError(writePrebuiltIndexStore(Store.str(), sampleIndex()));
+  writeManifest(Store.str(), R"json({
+    "format": "clangd-prebuilt-index-store",
+    "version": 1,
+    "definition": {
+      "encoding": "riff-index-file-v17",
+      "path": "definition/index.riff"
+    },
+    "symbols": 2,
+    "refs": 0,
+    "relations": 0
+  })json");
+
+  EXPECT_FALSE(loadPrebuiltIndexStore(Store.str(), SymbolOrigin::Static));
 }
 
 TEST(PrebuiltIndexStoreTest, LoadReturnsNullForMissingDefinitionPayload) {

@@ -4,9 +4,16 @@
 
 **Goal:** Build a first-phase Prebuilt Index Store workflow where `clangd-indexer` produces a directory store and local `clangd` loads the definition-ready layer synchronously, so go-to-definition can return implementation locations without waiting for Dex construction.
 
-**Architecture:** Add a small `index/PrebuiltIndexStore` API in `clangDaemon`, backed initially by a store manifest plus a definition RIFF payload loaded as `MemIndex` with Dex disabled. Wire the same API into `clangd-indexer --index-store=<dir>` and `clangd --index-store=<dir>`, then validate the OpenHarmony `Schedule` lookup before increasing sample size. `clangd-index-server` remains out of scope for this phase.
+**Architecture:** Add a small `index/PrebuiltIndexStore` API in `clangDaemon`, backed initially by a store manifest plus a symbols-only definition RIFF payload loaded into a lookup-only `SymbolIndex`. Wire the same API into `clangd-indexer --index-store=<dir>` and `clangd --index-store=<dir>`, then validate the OpenHarmony `Schedule` lookup before increasing sample size. `clangd-index-server` remains out of scope for this phase.
 
-**Tech Stack:** C++17, LLVM support libraries, clangd index slabs, clangd `MemIndex`, LLVM lit, clangd unit tests, Ninja/CMake.
+**Tech Stack:** C++17, LLVM support libraries, clangd index slabs, LLVM lit, clangd unit tests, Ninja/CMake.
+
+**Implementation note:** this plan was written before the performance pass. The
+final first-phase implementation intentionally differs from some embedded code
+snippets below: the prebuilt store writes only symbols to
+`definition/index.riff`, records `refs=0` and `relations=0`, loads a private
+lookup-only `SymbolIndex`, and rejects manifests whose counts do not match the
+payload. The source files are authoritative for implementation details.
 
 ---
 
@@ -18,12 +25,15 @@
 
 - Create `clang-tools-extra/clangd/index/PrebuiltIndexStore.cpp`
   - Writes `manifest.json` last.
-  - Writes `definition/index.riff` atomically using existing `IndexFileOut`.
+  - Writes a symbols-only `definition/index.riff` atomically using existing
+    `IndexFileOut`.
   - Reads and validates `manifest.json`.
-  - Loads `definition/index.riff` with `UseDex=false`, returning a `MemIndex`.
+  - Loads `definition/index.riff` into a lookup-only `SymbolIndex` without Dex
+    or `MemIndex` construction.
 
 - Create `clang-tools-extra/clangd/unittests/PrebuiltIndexStoreTests.cpp`
-  - Round-trip unit tests for lookup, refs, relations, manifest metadata, and corrupt or missing store behavior.
+  - Unit tests for lookup-only definition behavior, empty refs/relations/search,
+    manifest metadata, and corrupt or missing store behavior.
 
 - Modify `clang-tools-extra/clangd/CMakeLists.txt`
   - Add `index/PrebuiltIndexStore.cpp` to `clangDaemon`.
@@ -228,7 +238,7 @@ IndexFileIn sampleIndex() {
   return Data;
 }
 
-TEST(PrebuiltIndexStoreTest, RoundTripLookupRefsAndRelations) {
+TEST(PrebuiltIndexStoreTest, LoadsDefinitionLayerForLookupOnly) {
   TempStore Store;
   IndexFileIn Data = sampleIndex();
 
@@ -257,9 +267,7 @@ TEST(PrebuiltIndexStoreTest, RoundTripLookupRefsAndRelations) {
   EXPECT_FALSE(Loaded->refs(RefsReq, [&](const Ref &R) {
     FoundRefs.push_back(R);
   }));
-  ASSERT_THAT(FoundRefs, SizeIs(1));
-  EXPECT_EQ(llvm::StringRef(FoundRefs.front().Location.FileURI),
-            "file:///project/target.cc");
+  EXPECT_THAT(FoundRefs, IsEmpty());
 
   RelationsRequest RelationsReq;
   RelationsReq.Subjects.insert(BaseID);
@@ -268,7 +276,7 @@ TEST(PrebuiltIndexStoreTest, RoundTripLookupRefsAndRelations) {
   Loaded->relations(RelationsReq, [&](const SymbolID &, const Symbol &Object) {
     RelationObjects.push_back(getQualifiedName(Object));
   });
-  EXPECT_THAT(RelationObjects, ElementsAre("ns::Derived"));
+  EXPECT_THAT(RelationObjects, IsEmpty());
 }
 
 TEST(PrebuiltIndexStoreTest, WritesAndReadsManifestMetadata) {
@@ -280,8 +288,8 @@ TEST(PrebuiltIndexStoreTest, WritesAndReadsManifestMetadata) {
   EXPECT_EQ(Metadata->FormatVersion, 1u);
   EXPECT_EQ(Metadata->DefinitionEncoding, "riff-index-file-v17");
   EXPECT_EQ(Metadata->SymbolCount, 3u);
-  EXPECT_EQ(Metadata->RefCount, 1u);
-  EXPECT_EQ(Metadata->RelationCount, 1u);
+  EXPECT_EQ(Metadata->RefCount, 0u);
+  EXPECT_EQ(Metadata->RelationCount, 0u);
 }
 
 TEST(PrebuiltIndexStoreTest, MissingManifestIsRejected) {
@@ -392,193 +400,20 @@ loadPrebuiltIndexStore(llvm::StringRef StorePath, SymbolOrigin Origin);
 
 - [ ] **Step 3: Add the store implementation**
 
-Create `clang-tools-extra/clangd/index/PrebuiltIndexStore.cpp`:
+Create `clang-tools-extra/clangd/index/PrebuiltIndexStore.cpp` with these
+current implementation requirements:
 
-```cpp
-//===--- PrebuiltIndexStore.cpp ---------------------------------*- C++ -*-===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
-#include "index/PrebuiltIndexStore.h"
-#include "support/Logger.h"
-#include "llvm/Support/Error.h"
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/FileUtilities.h"
-#include "llvm/Support/JSON.h"
-#include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/Path.h"
-#include "llvm/Support/raw_ostream.h"
-
-namespace clang {
-namespace clangd {
-namespace {
-
-constexpr unsigned StoreFormatVersion = 1;
-constexpr llvm::StringLiteral StoreFormatName("clangd-prebuilt-index-store");
-constexpr llvm::StringLiteral DefinitionEncoding("riff-index-file-v17");
-constexpr llvm::StringLiteral DefinitionRelativePath("definition/index.riff");
-
-llvm::Error storeError(llvm::Twine Message) {
-  return llvm::createStringError(llvm::inconvertibleErrorCode(), Message);
-}
-
-std::string pathInStore(llvm::StringRef StorePath, llvm::StringRef Relative) {
-  llvm::SmallString<256> Result(StorePath);
-  llvm::sys::path::append(Result, Relative);
-  return Result.str().str();
-}
-
-uint64_t countRefs(const RefSlab *Refs) {
-  return Refs ? Refs->numRefs() : 0;
-}
-
-llvm::Expected<llvm::json::Object> readManifest(llvm::StringRef StorePath) {
-  auto ManifestPath = pathInStore(StorePath, "manifest.json");
-  auto Buffer = llvm::MemoryBuffer::getFile(ManifestPath);
-  if (!Buffer)
-    return llvm::errorCodeToError(Buffer.getError());
-
-  auto Parsed = llvm::json::parse(Buffer->get()->getBuffer());
-  if (!Parsed)
-    return Parsed.takeError();
-
-  auto *Object = Parsed->getAsObject();
-  if (!Object)
-    return storeError("prebuilt index store manifest must be a JSON object");
-  return std::move(*Object);
-}
-
-llvm::Expected<PrebuiltIndexStoreMetadata>
-metadataFromManifest(llvm::json::Object Manifest) {
-  auto Format = Manifest.getString("format");
-  if (!Format || *Format != StoreFormatName)
-    return storeError("prebuilt index store manifest has an unknown format");
-
-  auto Version = Manifest.getInteger("version");
-  if (!Version || *Version != StoreFormatVersion)
-    return storeError("prebuilt index store manifest has an unsupported version");
-
-  auto *Definition = Manifest.getObject("definition");
-  if (!Definition)
-    return storeError("prebuilt index store manifest is missing definition data");
-
-  auto Encoding = Definition->getString("encoding");
-  if (!Encoding || *Encoding != DefinitionEncoding)
-    return storeError("prebuilt index store definition encoding is unsupported");
-
-  auto Path = Definition->getString("path");
-  if (!Path || Path->empty())
-    return storeError("prebuilt index store definition path is missing");
-
-  PrebuiltIndexStoreMetadata Result;
-  Result.FormatVersion = *Version;
-  Result.DefinitionEncoding = Encoding->str();
-  Result.DefinitionPath = Path->str();
-  Result.SymbolCount = Manifest.getInteger("symbols").value_or(0);
-  Result.RefCount = Manifest.getInteger("refs").value_or(0);
-  Result.RelationCount = Manifest.getInteger("relations").value_or(0);
-  return Result;
-}
-
-std::string manifestText(const IndexFileIn &Data) {
-  uint64_t SymbolCount = Data.Symbols ? Data.Symbols->size() : 0;
-  uint64_t RefCount = countRefs(Data.Refs ? Data.Refs.getPointer() : nullptr);
-  uint64_t RelationCount = Data.Relations ? Data.Relations->size() : 0;
-
-  llvm::json::Object Manifest{
-      {"format", StoreFormatName},
-      {"version", StoreFormatVersion},
-      {"definition",
-       llvm::json::Object{
-           {"encoding", DefinitionEncoding},
-           {"path", DefinitionRelativePath},
-       }},
-      {"symbols", static_cast<int64_t>(SymbolCount)},
-      {"refs", static_cast<int64_t>(RefCount)},
-      {"relations", static_cast<int64_t>(RelationCount)},
-  };
-
-  std::string Text;
-  llvm::raw_string_ostream OS(Text);
-  OS << llvm::formatv("{0:2}", llvm::json::Value(std::move(Manifest)));
-  OS << '\n';
-  return OS.str();
-}
-
-} // namespace
-
-llvm::Error writePrebuiltIndexStore(llvm::StringRef StorePath,
-                                    const IndexFileIn &Data) {
-  if (StorePath.empty())
-    return storeError("prebuilt index store path is empty");
-  if (!Data.Symbols)
-    return storeError("prebuilt index store requires symbols");
-  if (!Data.Refs)
-    return storeError("prebuilt index store requires refs");
-  if (!Data.Relations)
-    return storeError("prebuilt index store requires relations");
-
-  if (auto EC = llvm::sys::fs::create_directories(StorePath))
-    return llvm::errorCodeToError(EC);
-  if (auto EC =
-          llvm::sys::fs::create_directories(pathInStore(StorePath, "definition")))
-    return llvm::errorCodeToError(EC);
-
-  IndexFileOut Out(Data);
-  Out.Format = IndexFileFormat::RIFF;
-
-  auto DefinitionPath = pathInStore(StorePath, DefinitionRelativePath);
-  if (auto Err = llvm::writeFileAtomically(
-          DefinitionPath + ".tmp.%%%%%%%%", DefinitionPath,
-          [&Out](llvm::raw_ostream &OS) {
-            OS << Out;
-            return llvm::Error::success();
-          }))
-    return Err;
-
-  auto ManifestPath = pathInStore(StorePath, "manifest.json");
-  return llvm::writeFileAtomically(ManifestPath + ".tmp.%%%%%%%%", ManifestPath,
-                                   manifestText(Data));
-}
-
-llvm::Expected<PrebuiltIndexStoreMetadata>
-readPrebuiltIndexStoreMetadata(llvm::StringRef StorePath) {
-  auto Manifest = readManifest(StorePath);
-  if (!Manifest)
-    return Manifest.takeError();
-  return metadataFromManifest(std::move(*Manifest));
-}
-
-std::unique_ptr<SymbolIndex>
-loadPrebuiltIndexStore(llvm::StringRef StorePath, SymbolOrigin Origin) {
-  auto Metadata = readPrebuiltIndexStoreMetadata(StorePath);
-  if (!Metadata) {
-    elog("Failed to read prebuilt index store {0}: {1}", StorePath,
-         Metadata.takeError());
-    return nullptr;
-  }
-
-  auto DefinitionPath = pathInStore(StorePath, Metadata->DefinitionPath);
-  auto Index = loadIndex(DefinitionPath, Origin, /*UseDex=*/false);
-  if (!Index) {
-    elog("Failed to load definition-ready index from prebuilt index store {0}",
-         StorePath);
-    return nullptr;
-  }
-
-  vlog("Loaded prebuilt index store {0}: symbols={1}, refs={2}, relations={3}",
-       StorePath, Metadata->SymbolCount, Metadata->RefCount,
-       Metadata->RelationCount);
-  return Index;
-}
-
-} // namespace clangd
-} // namespace clang
-```
+- validate the manifest format, version, definition encoding, exact
+  `definition/index.riff` relative path, unsigned counts, `refs == 0`, and
+  `relations == 0`;
+- remove any existing manifest before rewriting the payload so failed rewrites
+  fail closed;
+- write only `Data.Symbols` to `definition/index.riff`;
+- load the payload into a private lookup-only `SymbolIndex` backed by
+  `SymbolSlab`;
+- reject payloads whose symbol count differs from the manifest;
+- return empty results for fuzzy search, refs, relations, and file coverage in
+  this first-phase definition layer.
 
 - [ ] **Step 4: Run focused tests**
 
@@ -643,36 +478,16 @@ static llvm::cl::opt<std::string> IndexStore(
 
 - [ ] **Step 3: Write the store instead of stdout when requested**
 
-Replace the final emit block:
+Update `IndexerMain.cpp` so `--index-store` mode:
 
-```cpp
-  // Emit collected data.
-  clang::clangd::IndexFileOut Out(Data);
-  Out.Format = clang::clangd::Format;
-  llvm::outs() << Out;
-  return 0;
-```
-
-with:
-
-```cpp
-  if (!clang::clangd::IndexStore.empty()) {
-    if (auto StoreErr =
-            clang::clangd::writePrebuiltIndexStore(clang::clangd::IndexStore,
-                                                   Data)) {
-      clang::clangd::elog("Failed to write prebuilt index store {0}: {1}",
-                          clang::clangd::IndexStore, std::move(StoreErr));
-      return 1;
-    }
-    return 0;
-  }
-
-  // Emit collected data.
-  clang::clangd::IndexFileOut Out(Data);
-  Out.Format = clang::clangd::Format;
-  llvm::outs() << Out;
-  return 0;
-```
+- detects the option with `IndexStore.getNumOccurrences() != 0`, so
+  `--index-store=` is handled by the store writer and fails cleanly instead of
+  falling back to legacy stdout;
+- disables reference counting and omits refs/relations callbacks before running
+  the static indexing action;
+- writes the symbols-only store with `writePrebuiltIndexStore`;
+- emits the legacy monolithic index to stdout only when `--index-store` was not
+  specified.
 
 - [ ] **Step 4: Build and smoke-test the indexer**
 
@@ -1075,7 +890,8 @@ Run:
   2> /tmp/clangd_schedule_case/store.log
 ```
 
-Expected: first definition response is `.cpp:83` and logs include `Loaded MemIndex`.
+Expected: first definition response is `.cpp:83` and logs include
+`Loaded lookup-only index`.
 
 - [ ] **Step 3: Append small-set metrics**
 
@@ -1321,8 +1137,11 @@ The first-phase user flow is:
 Expected behavior:
 
 - Store generation is offline and may take time.
-- `clangd` startup synchronously loads the definition-ready layer.
+- `clangd` synchronously loads the symbols-only definition-ready layer before
+  answering definition queries that need the external index.
 - The first `textDocument/definition` for the OpenHarmony `Schedule` call returns `n_async_work_callback.cpp:83`.
+- First-phase store data does not serve fuzzy search, refs, or relations; those
+  remain later-phase work.
 - No `clangd-index-server` process is required.
 
 ---

@@ -131,11 +131,7 @@ The store is a directory, not a single large file:
 store/
   manifest.json
   definition/
-    symbols.bin
-    lookup.bin
-    refs.bin
-    relations.bin
-    files.bin
+    index.riff
   search/
     dex-symbols.bin
     dex-postings.bin
@@ -153,13 +149,19 @@ store/
 - compile database identity;
 - target triple and relevant driver/resource-dir metadata;
 - store contents and readiness sections;
-- file count, symbol count, ref count, relation count;
+- symbol count, ref count, relation count;
 - checksums for store files.
 
-The `definition/` section is mandatory. The `search/` section is optional for
-early milestones, but should become the default once Dex serialization is stable.
-The `shards/` section is optional and can be used for incremental rebuilds and
-debuggability.
+The first-phase `definition/` section is mandatory and intentionally
+symbols-only. `refs` and `relations` are recorded as zero for that layer. The
+`search/` section is optional for early milestones, but should become the
+default once Dex serialization is stable. The `shards/` section is optional and
+can be used for incremental rebuilds and debuggability.
+
+`clangd` must reject a first-phase manifest that declares nonzero refs or
+relations, and must reject a payload whose symbol count differs from the
+manifest. This avoids silently accepting stale stores produced by incompatible
+tools.
 
 ## Definition-Ready Data
 
@@ -167,16 +169,15 @@ Definition-ready data must be sufficient for:
 
 - `lookup`;
 - go-to-definition;
-- references needed by definition and xref flows;
-- relation queries needed by existing clangd behavior;
-- determining whether a file is covered by the index.
 
-This layer should avoid rebuilding Dex. It should load compact tables directly:
+First-phase definition-ready data is not required to serve fuzzy search,
+references, relations, or file coverage. Those queries may fall back to normal
+clangd behavior or wait for later search/xref-ready layers.
+
+This layer should avoid rebuilding Dex and avoid building a `MemIndex` hash
+table. It should load compact symbol data directly:
 
 - `SymbolID -> Symbol` with canonical declaration and definition locations;
-- `SymbolID -> refs`;
-- `(Subject, Predicate) -> Object SymbolID list`;
-- indexed file coverage and content digests.
 
 Definition-ready loading must be deterministic and complete before the external
 index is exposed for definition queries.
@@ -203,22 +204,23 @@ slabs.
 ## Integration Points
 
 `clangd-indexer` gains a mode to produce the Prebuilt Index Store from a CDB.
-It owns the expensive offline work:
+In the first phase it owns this offline work:
 
 - running static indexing for TUs;
 - merging duplicate symbols;
-- collecting refs and relations;
-- building definition-ready tables;
-- building search-ready Dex data;
+- writing a symbols-only definition-ready layer for low-latency lookup;
 - writing manifest and data files atomically.
+
+Later phases may add refs/relations collection and search-ready Dex data to the
+same store, but those are intentionally not part of the first-phase
+`--index-store` path.
 
 `clangd` gains an external index kind for the store. On startup it:
 
 1. validates the manifest;
-2. synchronously loads definition-ready data;
-3. exposes definition-ready index behavior;
-4. loads or maps search-ready data;
-5. reports readiness in logs and trace events.
+2. synchronously loads the symbols-only definition-ready layer;
+3. exposes lookup behavior for definition queries;
+4. reports readiness in logs and trace events.
 
 `clangd-index-server` integration is deferred. It should reuse the same store
 loader later, but first-phase code should not depend on server behavior.
@@ -261,9 +263,8 @@ Unit tests should cover:
 - missing or corrupt sections;
 - loading definition tables;
 - lookup behavior;
-- refs behavior;
-- relation behavior;
-- file coverage behavior.
+- first-phase refs, relations, fuzzy search, and file coverage are absent from
+  the definition-ready layer.
 
 ## Performance Tests
 

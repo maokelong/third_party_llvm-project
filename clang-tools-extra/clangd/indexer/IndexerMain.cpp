@@ -52,7 +52,8 @@ public:
 
   std::unique_ptr<FrontendAction> create() override {
     SymbolCollector::Options Opts;
-    Opts.CountReferences = true;
+    bool WritingPrebuiltStore = IndexStore.getNumOccurrences() != 0;
+    Opts.CountReferences = !WritingPrebuiltStore;
     Opts.FileFilter = [&](const SourceManager &SM, FileID FID) {
       const auto *F = SM.getFileEntryForID(FID);
       if (!F)
@@ -63,33 +64,37 @@ public:
       std::lock_guard<std::mutex> Lock(FilesMu);
       return Files.insert(*AbsPath).second; // Skip already processed files.
     };
-    return createStaticIndexingAction(
-        Opts,
-        [&](SymbolSlab S) {
-          // Merge as we go.
-          std::lock_guard<std::mutex> Lock(SymbolsMu);
-          for (const auto &Sym : S) {
-            if (const auto *Existing = Symbols.find(Sym.ID))
-              Symbols.insert(mergeSymbol(*Existing, Sym));
-            else
-              Symbols.insert(Sym);
-          }
-        },
-        [&](RefSlab S) {
-          std::lock_guard<std::mutex> Lock(RefsMu);
-          for (const auto &Sym : S) {
-            // Deduplication happens during insertion.
-            for (const auto &Ref : Sym.second)
-              Refs.insert(Sym.first, Ref);
-          }
-        },
-        [&](RelationSlab S) {
-          std::lock_guard<std::mutex> Lock(RelsMu);
-          for (const auto &R : S) {
-            Relations.insert(R);
-          }
-        },
-        /*IncludeGraphCallback=*/nullptr);
+    auto SymbolsCallback = [&](SymbolSlab S) {
+      // Merge as we go.
+      std::lock_guard<std::mutex> Lock(SymbolsMu);
+      for (const auto &Sym : S) {
+        if (const auto *Existing = Symbols.find(Sym.ID))
+          Symbols.insert(mergeSymbol(*Existing, Sym));
+        else
+          Symbols.insert(Sym);
+      }
+    };
+    std::function<void(RefSlab)> RefsCallback;
+    std::function<void(RelationSlab)> RelationsCallback;
+    if (!WritingPrebuiltStore) {
+      RefsCallback = [&](RefSlab S) {
+        std::lock_guard<std::mutex> Lock(RefsMu);
+        for (const auto &Sym : S) {
+          // Deduplication happens during insertion.
+          for (const auto &Ref : Sym.second)
+            Refs.insert(Sym.first, Ref);
+        }
+      };
+      RelationsCallback = [&](RelationSlab S) {
+        std::lock_guard<std::mutex> Lock(RelsMu);
+        for (const auto &R : S) {
+          Relations.insert(R);
+        }
+      };
+    }
+    return createStaticIndexingAction(Opts, SymbolsCallback, RefsCallback,
+                                      RelationsCallback,
+                                      /*IncludeGraphCallback=*/nullptr);
   }
 
   bool runInvocation(std::shared_ptr<CompilerInvocation> Invocation,
@@ -161,9 +166,8 @@ int main(int argc, const char **argv) {
   }
 
   if (clang::clangd::IndexStore.getNumOccurrences() != 0) {
-    if (auto StoreErr =
-            clang::clangd::writePrebuiltIndexStore(clang::clangd::IndexStore,
-                                                   Data)) {
+    if (auto StoreErr = clang::clangd::writePrebuiltIndexStore(
+            clang::clangd::IndexStore, Data)) {
       clang::clangd::elog("Failed to write prebuilt index store {0}: {1}",
                           clang::clangd::IndexStore, std::move(StoreErr));
       return 1;
