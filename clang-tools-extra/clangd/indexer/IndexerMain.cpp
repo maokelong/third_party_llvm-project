@@ -160,7 +160,7 @@ int main(int argc, const char **argv) {
     clang::clangd::elog("{0}", std::move(Err));
   }
 
-  if (!clang::clangd::IndexStore.empty()) {
+  if (clang::clangd::IndexStore.getNumOccurrences() != 0) {
     if (auto StoreErr =
             clang::clangd::writePrebuiltIndexStore(clang::clangd::IndexStore,
                                                    Data)) {
