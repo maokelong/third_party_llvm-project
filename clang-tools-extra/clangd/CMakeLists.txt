@@ -114,6 +114,7 @@ add_clang_library(clangDaemon
   index/Index.cpp
   index/IndexAction.cpp
   index/MemIndex.cpp
+  index/PrebuiltIndexStore.cpp
   index/Merge.cpp
   index/ProjectAware.cpp
   index/Ref.cpp
