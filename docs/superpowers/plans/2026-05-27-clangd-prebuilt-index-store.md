@@ -63,6 +63,7 @@ Use a separate build directory for this worktree because existing build outputs 
 Run:
 
 ```bash
+PATH=/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/bin:$PATH \
 /home/mkl/llvm-ohos/master/prebuilts/cmake/linux-x86/bin/cmake \
   -S /home/mkl/.config/superpowers/worktrees/llvm-project/clangd-index-load-redesign/llvm \
   -B /home/mkl/llvm-ohos/master/out/clangd-index-store-redesign \
@@ -72,8 +73,15 @@ Run:
   -DLLVM_TARGETS_TO_BUILD="X86;ARM;AArch64" \
   -DLLVM_ENABLE_ASSERTIONS=OFF \
   -DCLANGD_ENABLE_REMOTE=ON \
+  -DPROTOC=/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/bin/protoc \
+  -DGRPC_CPP_PLUGIN=/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/bin/grpc_cpp_plugin \
+  -DCMAKE_LIBRARY_PATH=/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/lib/x86_64-linux-gnu \
+  -DCMAKE_INCLUDE_PATH=/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/include \
   -DCMAKE_C_COMPILER=/home/mkl/llvm-ohos/master/prebuilts/clang/ohos/linux-x86_64/llvm/bin/clang \
   -DCMAKE_CXX_COMPILER=/home/mkl/llvm-ohos/master/prebuilts/clang/ohos/linux-x86_64/llvm/bin/clang++ \
+  -DCMAKE_C_FLAGS="--sysroot=/home/mkl/llvm-ohos/master/host-sysroot -fstack-protector-strong" \
+  -DCMAKE_CXX_FLAGS="--sysroot=/home/mkl/llvm-ohos/master/host-sysroot -fstack-protector-strong -I/home/mkl/llvm-ohos/master/host-sysroot/usr/include/c++/11 -I/home/mkl/llvm-ohos/master/host-sysroot/usr/include/x86_64-linux-gnu/c++/11 -I/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/include" \
+  -DCMAKE_EXE_LINKER_FLAGS="--sysroot=/home/mkl/llvm-ohos/master/host-sysroot -fuse-ld=lld --rtlib=compiler-rt -L/home/mkl/llvm-ohos/master/host-sysroot/usr/lib/gcc/x86_64-linux-gnu/11 -L/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/lib/x86_64-linux-gnu -Wl,-rpath,\$ORIGIN/../lib -Wl,-rpath-link,/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/lib/x86_64-linux-gnu -Wl,--disable-new-dtags -Wl,-z,relro,-z,now -pie -Wl,-z,noexecstack" \
   -DCMAKE_MAKE_PROGRAM=/home/mkl/llvm-ohos/master/prebuilts/build-tools/linux-x86/bin/ninja
 ```
 
