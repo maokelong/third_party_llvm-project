@@ -57,6 +57,11 @@
 ## Build Setup
 
 Use a separate build directory for this worktree because existing build outputs may point at the original checkout.
+All Ninja commands in this plan should be run with the grpc-tools runtime library path:
+
+```bash
+export LD_LIBRARY_PATH=/home/mkl/llvm-ohos/master/local-debs/grpc-tools/root/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}
+```
 
 - [ ] **Step 1: Configure the worktree build**
 
