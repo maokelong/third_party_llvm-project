@@ -16,6 +16,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include <limits>
 
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
@@ -41,12 +42,23 @@ void assertNoError(llvm::Error Err) {
     FAIL() << llvm::toString(std::move(Err));
 }
 
-void writeManifest(llvm::StringRef StorePath, llvm::StringRef Manifest) {
-  llvm::SmallString<256> ManifestPath(StorePath);
-  llvm::sys::path::append(ManifestPath, "manifest.json");
+void expectError(llvm::Error Err) {
+  if (!Err) {
+    ADD_FAILURE() << "expected an error";
+    return;
+  }
+  llvm::consumeError(std::move(Err));
+}
 
+std::string pathInStore(llvm::StringRef StorePath, llvm::StringRef Relative) {
+  llvm::SmallString<256> Result(StorePath);
+  llvm::sys::path::append(Result, Relative);
+  return Result.str().str();
+}
+
+void writeManifest(llvm::StringRef StorePath, llvm::StringRef Manifest) {
   std::error_code EC;
-  llvm::raw_fd_ostream OS(ManifestPath, EC);
+  llvm::raw_fd_ostream OS(pathInStore(StorePath, "manifest.json"), EC);
   ASSERT_FALSE(EC) << EC.message();
   OS << Manifest;
 }
@@ -166,6 +178,7 @@ TEST(PrebuiltIndexStoreTest, WritesAndReadsManifestMetadata) {
   ASSERT_TRUE(bool(Metadata)) << llvm::toString(Metadata.takeError());
   EXPECT_EQ(Metadata->FormatVersion, 1u);
   EXPECT_EQ(Metadata->DefinitionEncoding, "riff-index-file-v17");
+  EXPECT_EQ(Metadata->DefinitionPath, "definition/index.riff");
   EXPECT_EQ(Metadata->SymbolCount, 3u);
   EXPECT_EQ(Metadata->RefCount, 1u);
   EXPECT_EQ(Metadata->RelationCount, 1u);
@@ -176,6 +189,23 @@ TEST(PrebuiltIndexStoreTest, MissingManifestIsRejected) {
   auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
   EXPECT_ERROR(Metadata);
   EXPECT_FALSE(loadPrebuiltIndexStore(Store.str(), SymbolOrigin::Static));
+}
+
+TEST(PrebuiltIndexStoreTest, RejectsInvalidWriteInputs) {
+  expectError(writePrebuiltIndexStore("", sampleIndex()));
+
+  TempStore Store;
+  IndexFileIn MissingSymbols = sampleIndex();
+  MissingSymbols.Symbols.reset();
+  expectError(writePrebuiltIndexStore(Store.str(), MissingSymbols));
+
+  IndexFileIn MissingRefs = sampleIndex();
+  MissingRefs.Refs.reset();
+  expectError(writePrebuiltIndexStore(Store.str(), MissingRefs));
+
+  IndexFileIn MissingRelations = sampleIndex();
+  MissingRelations.Relations.reset();
+  expectError(writePrebuiltIndexStore(Store.str(), MissingRelations));
 }
 
 TEST(PrebuiltIndexStoreTest, RejectsUnexpectedDefinitionPaths) {
@@ -190,6 +220,27 @@ TEST(PrebuiltIndexStoreTest, RejectsUnexpectedDefinitionPaths) {
     auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
     EXPECT_ERROR(Metadata);
   }
+}
+
+TEST(PrebuiltIndexStoreTest, ReadsUint64ManifestCounts) {
+  TempStore Store;
+  writeManifest(Store.str(), R"json({
+    "format": "clangd-prebuilt-index-store",
+    "version": 1,
+    "definition": {
+      "encoding": "riff-index-file-v17",
+      "path": "definition/index.riff"
+    },
+    "symbols": 18446744073709551615,
+    "refs": 9223372036854775808,
+    "relations": 0
+  })json");
+
+  auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
+  ASSERT_TRUE(bool(Metadata)) << llvm::toString(Metadata.takeError());
+  EXPECT_EQ(Metadata->SymbolCount, std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(Metadata->RefCount, uint64_t{9223372036854775808ULL});
+  EXPECT_EQ(Metadata->RelationCount, 0u);
 }
 
 TEST(PrebuiltIndexStoreTest, RejectsInvalidManifestCounts) {
@@ -233,6 +284,27 @@ TEST(PrebuiltIndexStoreTest, RejectsInvalidManifestCounts) {
     auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
     EXPECT_ERROR(Metadata);
   }
+}
+
+TEST(PrebuiltIndexStoreTest, LoadReturnsNullForMissingDefinitionPayload) {
+  TempStore Store;
+  writeManifest(Store.str(),
+                manifestWithDefinitionPath("definition/index.riff"));
+  EXPECT_FALSE(loadPrebuiltIndexStore(Store.str(), SymbolOrigin::Static));
+}
+
+TEST(PrebuiltIndexStoreTest, FailedRewriteRemovesExistingManifest) {
+  TempStore Store;
+  assertNoError(writePrebuiltIndexStore(Store.str(), sampleIndex()));
+
+  EXPECT_FALSE(
+      llvm::sys::fs::remove(pathInStore(Store.str(), "definition/index.riff")));
+  EXPECT_FALSE(llvm::sys::fs::create_directory(
+      pathInStore(Store.str(), "definition/index.riff")));
+
+  expectError(writePrebuiltIndexStore(Store.str(), sampleIndex()));
+  EXPECT_FALSE(
+      llvm::sys::fs::exists(pathInStore(Store.str(), "manifest.json")));
 }
 
 } // namespace

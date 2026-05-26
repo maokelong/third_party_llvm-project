@@ -40,15 +40,16 @@ uint64_t countRefs(const RefSlab *Refs) { return Refs ? Refs->numRefs() : 0; }
 
 llvm::Expected<uint64_t> getCount(const llvm::json::Object &Manifest,
                                   llvm::StringRef Field) {
-  auto Count = Manifest.getInteger(Field);
-  if (!Count)
+  auto *Value = Manifest.get(Field);
+  if (!Value)
     return storeError(llvm::Twine("prebuilt index store manifest is missing ") +
                       Field + " count");
-  if (*Count < 0)
+  auto Count = Value->getAsUINT64();
+  if (!Count)
     return storeError(
-        llvm::Twine("prebuilt index store manifest has negative ") + Field +
+        llvm::Twine("prebuilt index store manifest has invalid ") + Field +
         " count");
-  return static_cast<uint64_t>(*Count);
+  return *Count;
 }
 
 llvm::Expected<llvm::json::Object> readManifest(llvm::StringRef StorePath) {
@@ -125,9 +126,9 @@ std::string manifestText(const IndexFileIn &Data) {
            {"encoding", DefinitionEncoding},
            {"path", DefinitionRelativePath},
        }},
-      {"symbols", static_cast<int64_t>(SymbolCount)},
-      {"refs", static_cast<int64_t>(RefCount)},
-      {"relations", static_cast<int64_t>(RelationCount)},
+      {"symbols", SymbolCount},
+      {"refs", RefCount},
+      {"relations", RelationCount},
   };
 
   std::string Text;
@@ -156,6 +157,10 @@ llvm::Error writePrebuiltIndexStore(llvm::StringRef StorePath,
           pathInStore(StorePath, "definition")))
     return llvm::errorCodeToError(EC);
 
+  auto ManifestPath = pathInStore(StorePath, "manifest.json");
+  if (auto EC = llvm::sys::fs::remove(ManifestPath))
+    return llvm::errorCodeToError(EC);
+
   IndexFileOut Out(Data);
   Out.Format = IndexFileFormat::RIFF;
 
@@ -168,7 +173,6 @@ llvm::Error writePrebuiltIndexStore(llvm::StringRef StorePath,
                                            }))
     return Err;
 
-  auto ManifestPath = pathInStore(StorePath, "manifest.json");
   return llvm::writeFileAtomically(ManifestPath + ".tmp.%%%%%%%%", ManifestPath,
                                    manifestText(Data));
 }
