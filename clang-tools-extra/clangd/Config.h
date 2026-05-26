@@ -71,10 +71,11 @@ struct Config {
   enum class BackgroundPolicy { Build, Skip };
   /// Describes an external index configuration.
   struct ExternalIndexSpec {
-    enum { None, File, Server } Kind = None;
+    enum { None, File, Store, Server } Kind = None;
     /// This is one of:
     /// - Address of a clangd-index-server, in the form of "ip:port".
     /// - Absolute path to an index produced by clangd-indexer.
+    /// - Absolute path to a directory produced by clangd-indexer --index-store.
     std::string Location;
     /// Absolute path to source root this index is associated with, uses
     /// forward-slashes.

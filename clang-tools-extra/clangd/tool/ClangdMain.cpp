@@ -21,6 +21,7 @@
 #include "index/Index.h"
 #include "index/MemIndex.h"
 #include "index/Merge.h"
+#include "index/PrebuiltIndexStore.h"
 #include "index/ProjectAware.h"
 #include "index/remote/Client.h"
 #include "support/Path.h"
@@ -361,6 +362,14 @@ opt<Path> IndexFile{
     Hidden,
 };
 
+opt<Path> IndexStore{
+    "index-store",
+    cat(Misc),
+    desc("Prebuilt index store directory produced by clangd-indexer "
+         "--index-store. The definition-ready layer is loaded synchronously."),
+    init(""),
+};
+
 opt<bool> Test{
     "lit-test",
     cat(Misc),
@@ -615,7 +624,7 @@ loadExternalIndex(const Config::ExternalIndexSpec &External,
     log("Associating {0} with remote index at {1}.", External.MountPoint,
         External.Location);
     return remote::getClient(External.Location, External.MountPoint);
-  case Config::ExternalIndexSpec::File:
+  case Config::ExternalIndexSpec::File: {
     log("Associating {0} with monolithic index at {1}.", External.MountPoint,
         External.Location);
     auto NewIndex = std::make_unique<SwapIndex>(std::make_unique<MemIndex>());
@@ -631,6 +640,14 @@ loadExternalIndex(const Config::ExternalIndexSpec &External,
       IndexLoadTask();
     }
     return std::move(NewIndex);
+  }
+  case Config::ExternalIndexSpec::Store:
+    log("Associating {0} with prebuilt index store at {1}.",
+        External.MountPoint, External.Location);
+    if (auto Idx =
+            loadPrebuiltIndexStore(External.Location, SymbolOrigin::Static))
+      return Idx;
+    return std::make_unique<MemIndex>();
   }
   llvm_unreachable("Invalid ExternalIndexKind.");
 }
@@ -679,9 +696,15 @@ public:
       Spec.Location = IndexFile;
       IndexSpec = std::move(Spec);
     }
+    if (!IndexStore.empty()) {
+      Config::ExternalIndexSpec Spec;
+      Spec.Kind = Spec.Store;
+      Spec.Location = IndexStore;
+      IndexSpec = std::move(Spec);
+    }
 #if CLANGD_ENABLE_REMOTE
     if (!RemoteIndexAddress.empty()) {
-      assert(!ProjectRoot.empty() && IndexFile.empty());
+      assert(!ProjectRoot.empty() && IndexFile.empty() && IndexStore.empty());
       Config::ExternalIndexSpec Spec;
       Spec.Kind = Spec.Server;
       Spec.Location = RemoteIndexAddress;
@@ -875,21 +898,31 @@ clangd accepts flags on the commandline, and in the CLANGD_FLAGS environment var
   Opts.BuildDynamicSymbolIndex = true;
   std::vector<std::unique_ptr<SymbolIndex>> IdxStack;
   std::unique_ptr<SymbolIndex> StaticIdx;
+  if (IndexStore.getNumOccurrences() && IndexStore.empty()) {
+    llvm::errs() << "--index-store requires a non-empty path.\n";
+    return 1;
+  }
+  unsigned ExternalIndexSources = 0;
+  if (!IndexFile.empty())
+    ++ExternalIndexSources;
+  if (!IndexStore.empty())
+    ++ExternalIndexSources;
 #if CLANGD_ENABLE_REMOTE
+  if (!RemoteIndexAddress.empty())
+    ++ExternalIndexSources;
   if (RemoteIndexAddress.empty() != ProjectRoot.empty()) {
     llvm::errs() << "remote-index-address and project-path have to be "
                     "specified at the same time.";
     return 1;
   }
-  if (!RemoteIndexAddress.empty()) {
-    if (IndexFile.empty()) {
-      log("Connecting to remote index at {0}", RemoteIndexAddress);
-    } else {
-      elog("When enabling remote index, IndexFile should not be specified. "
-           "Only one can be used at time. Remote index will ignored.");
-    }
-  }
+  if (!RemoteIndexAddress.empty())
+    log("Connecting to remote index at {0}", RemoteIndexAddress);
 #endif
+  if (ExternalIndexSources > 1) {
+    llvm::errs() << "--index-file, --index-store, and --remote-index-address "
+                    "are mutually exclusive.\n";
+    return 1;
+  }
   Opts.BackgroundIndex = EnableBackgroundIndex;
   Opts.BackgroundIndexPriority = BackgroundIndexPriority;
   Opts.ReferencesLimit = ReferencesLimit;
