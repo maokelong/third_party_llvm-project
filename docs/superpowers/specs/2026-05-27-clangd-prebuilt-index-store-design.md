@@ -3,8 +3,7 @@
 ## Goal
 
 Reduce the end-to-end latency from receiving a compile database to serving
-accurate cross-file symbol definitions in `clangd` and
-`clangd-index-server`.
+accurate cross-file symbol definitions in `clangd`.
 
 The primary success case is the OpenHarmony `Schedule` lookup:
 
@@ -17,9 +16,14 @@ The primary success case is the OpenHarmony `Schedule` lookup:
   `/home/mkl/ohos/openharmony_full/foundation/filemanagement/file_api/interfaces/kits/js/src/common/napi/n_async/n_async_work_callback.h`
   at line 28
 
-The target is a 10x improvement in the time until accurate definitions are
-available, compared with the current monolithic index-file load and digest path.
-Compatibility with existing index files is not required.
+The first-phase target is a 10x improvement in the time until accurate
+definitions are available in local `clangd`, compared with the current
+monolithic index-file load and digest path. Compatibility with existing index
+files is not required.
+
+`clangd-index-server` is not part of the first phase. It may be added later as
+an optional consumer of the same store once the local `clangd` path meets the
+correctness and latency targets.
 
 ## Current Findings
 
@@ -49,9 +53,9 @@ before the first accurate answer can be served.
 ## Proposed Approach
 
 Introduce a new directory-based Prebuilt Index Store. This store is produced by
-the tools shipped with this clangd build, and is consumed by `clangd` and
-`clangd-index-server`. It replaces the existing monolithic index-file workflow
-for this use case.
+the tools shipped with this clangd build, and is consumed directly by local
+`clangd`. It replaces the existing monolithic index-file workflow for the first
+phase.
 
 The store is intentionally not compatible with existing `.idx` files.
 
@@ -60,16 +64,18 @@ The store has two readiness levels:
 1. Definition-ready
 2. Search-ready
 
-Definition-ready data is loaded synchronously before `clangd` or
-`clangd-index-server` reports the index as available for definition queries. This
-prevents serving stale or incomplete declaration-only results when a complete
-prebuilt index exists.
+Definition-ready data is loaded synchronously before `clangd` reports the
+external index as available for definition queries. This prevents serving stale
+or incomplete declaration-only results when a complete prebuilt index exists.
 
 Search-ready data covers fuzzy find, global symbols, and completion-oriented Dex
 queries. It can be prebuilt and memory-mapped or restored after definition-ready
 data, so accurate go-to-definition is not blocked on all search structures.
 
-## User Workflow
+## First-Phase User Workflow
+
+The first-phase workflow uses two tools: `clangd-indexer` and `clangd`.
+`clangd-index-server` is not required.
 
 The user starts with a compile database:
 
@@ -83,21 +89,39 @@ The provided indexing tool produces a store:
 clangd-indexer --index-store=/path/to/store compile_commands.json
 ```
 
-`clangd` consumes the store:
+This is an offline step. It can be run manually, by a script, or by a build
+system hook after the CDB is generated.
+
+`clangd` consumes the store directly:
 
 ```text
 clangd --index-store=/path/to/store --compile-commands-dir=/path/to/cdb
 ```
 
-`clangd-index-server` consumes the same store:
+For the OpenHarmony tree, the intended shape is:
+
+```bash
+clangd-indexer \
+  --index-store=/tmp/ohos.clangd-store \
+  /home/mkl/ohos/openharmony_full/out/rk3568/compile_commands.json
+
+clangd \
+  --compile-commands-dir=/home/mkl/ohos/openharmony_full/out/rk3568 \
+  --index-store=/tmp/ohos.clangd-store \
+  --background-index=0
+```
+
+The editor connects to `clangd` normally. After `clangd` loads the
+definition-ready layer, cross-file go-to-definition should be accurate without
+starting any separate index service.
+
+Later phases may add:
 
 ```text
 clangd-index-server --index-store=/path/to/store --project-root=/path/to/source
 ```
 
-The command-line interface will use `--index-store=<dir>` for all three tools.
-`clangd-index-server` will accept `--project-root=<path>` when used with
-`--index-store`, rather than relying on positional index-file arguments.
+That server mode is optional and should not block first-phase delivery.
 
 ## Store Layout
 
@@ -196,9 +220,8 @@ It owns the expensive offline work:
 4. loads or maps search-ready data;
 5. reports readiness in logs and trace events.
 
-`clangd-index-server` gains the same store loader. It should expose the service
-only after definition-ready data is loaded. Search-ready loading can be separate
-if server APIs need it.
+`clangd-index-server` integration is deferred. It should reuse the same store
+loader later, but first-phase code should not depend on server behavior.
 
 ## Error Handling
 
@@ -229,8 +252,8 @@ The main end-to-end test uses the OpenHarmony `Schedule` case:
 6. Assert the returned range points to line 83 in user-facing one-based terms.
 7. Assert the returned result is not `n_async_work_callback.h:28`.
 
-The same scenario must be verified through `clangd-index-server` once the server
-store loader is implemented.
+`clangd-index-server` does not need to pass this test in the first phase because
+the first-phase user workflow does not start the server.
 
 Unit tests should cover:
 
@@ -263,19 +286,22 @@ Use staged data sets:
 - 10 percent OpenHarmony sample;
 - full OpenHarmony compile database.
 
-The headline metric is time from launching clangd or clangd-index-server with an
-already built store to accurate definition response. Store generation time is a
-separate offline metric.
+The headline metric is time from launching `clangd` with an already built store
+to accurate definition response. Store generation time is a separate offline
+metric.
 
 ## Milestones
 
 1. Add a test-only store reader and writer for definition-ready data.
 2. Add an index implementation backed by definition-ready tables.
-3. Add `clangd` support for loading the store and serving accurate definitions.
-4. Add the OpenHarmony `Schedule` end-to-end test.
-5. Add `clangd-index-server` support for the store.
-6. Add search-ready Dex serialization and loading.
-7. Scale performance validation from small samples to full CDB.
+3. Add `clangd-indexer --index-store=<dir>` support for generating the store
+   from a CDB.
+4. Add `clangd --index-store=<dir>` support for loading the store and serving
+   accurate definitions.
+5. Add the OpenHarmony `Schedule` end-to-end test for local `clangd`.
+6. Scale definition-ready performance validation from small samples to full CDB.
+7. Add search-ready Dex serialization and loading.
+8. Optionally add `clangd-index-server` support for the store.
 
 The first useful milestone is definition-ready support. It should already fix
 the user-visible header-vs-implementation behavior without waiting for full Dex
@@ -286,6 +312,7 @@ search readiness.
 - Supporting old index files.
 - Preserving exact background-index shard format.
 - Reusing the old monolithic `.idx` file as the primary user workflow.
+- Adding `clangd-index-server` support in the first phase.
 - Making fuzzy search ready before accurate go-to-definition.
 - Changing xref ranking to mask incomplete index loading.
 
@@ -294,6 +321,8 @@ search readiness.
 The first implementation will use these defaults:
 
 - The flag spelling is `--index-store=<dir>`.
+- The first-phase consuming tools are `clangd-indexer` and `clangd`.
+  `clangd-index-server` support is explicitly deferred.
 - Definition-ready tables are eagerly read into compact owned data structures.
   Memory mapping can be added later if measurement shows that copying dominates
   load time.
