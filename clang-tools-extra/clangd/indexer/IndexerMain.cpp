@@ -14,6 +14,7 @@
 #include "Compiler.h"
 #include "index/IndexAction.h"
 #include "index/Merge.h"
+#include "index/PrebuiltIndexStore.h"
 #include "index/Ref.h"
 #include "index/Serialization.h"
 #include "index/Symbol.h"
@@ -37,6 +38,13 @@ static llvm::cl::opt<IndexFileFormat>
                             clEnumValN(IndexFileFormat::RIFF, "binary",
                                        "binary RIFF format")),
            llvm::cl::init(IndexFileFormat::RIFF));
+
+static llvm::cl::opt<std::string> IndexStore(
+    "index-store",
+    llvm::cl::desc("Directory where a clangd prebuilt index store is written. "
+                   "When set, clangd-indexer writes the store and does not "
+                   "write the legacy monolithic index to stdout."),
+    llvm::cl::init(""));
 
 class IndexActionFactory : public tooling::FrontendActionFactory {
 public:
@@ -150,6 +158,17 @@ int main(int argc, const char **argv) {
           clang::clangd::CommandMangler::detect()));
   if (Err) {
     clang::clangd::elog("{0}", std::move(Err));
+  }
+
+  if (!clang::clangd::IndexStore.empty()) {
+    if (auto StoreErr =
+            clang::clangd::writePrebuiltIndexStore(clang::clangd::IndexStore,
+                                                   Data)) {
+      clang::clangd::elog("Failed to write prebuilt index store {0}: {1}",
+                          clang::clangd::IndexStore, std::move(StoreErr));
+      return 1;
+    }
+    return 0;
   }
 
   // Emit collected data.
