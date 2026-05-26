@@ -1,0 +1,15 @@
+# REQUIRES: shell
+# RUN: rm -rf %/t.store %/t.project
+# RUN: mkdir -p %/t.project
+# RUN: printf '%b' 'int foo();\n' > %/t.project/foo.h
+# RUN: printf '%b' '#include "foo.h"\nint foo() { return 42; }\n' > %/t.project/foo.cpp
+# RUN: printf '%b' '#include "foo.h"\nint main() {\n  return foo();\n}\n' > %/t.project/bar.cpp
+# RUN: printf '%b' '[\n  {\n    "directory": "%/t.project",\n    "command": "clang -I. -std=c++17 foo.cpp",\n    "file": "%/t.project/foo.cpp"\n  }\n]\n' > %/t.project/compile_commands.json
+# RUN: printf '%b' '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"processId":123,"rootPath":"clangd","capabilities":{},"trace":"off"}}\n---\n{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://%/t.project/bar.cpp","languageId":"cpp","version":1,"text":"#include \"foo.h\"\\nint main() {\\n  return foo();\\n}\\n"}}}\n---\n{"jsonrpc":"2.0","id":1,"method":"sync","params":null}\n---\n{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file://%/t.project/bar.cpp"},"position":{"line":2,"character":9}}}\n---\n{"jsonrpc":"2.0","id":3,"method":"shutdown"}\n---\n{"jsonrpc":"2.0","method":"exit"}\n' > %/t.request
+# RUN: clangd-indexer --executor=all-TUs --index-store=%/t.store %/t.project/compile_commands.json
+# RUN: clangd --compile-commands-dir=%/t.project --index-store=%/t.store -background-index=0 -lit-test < %/t.request | FileCheck %s
+
+# CHECK: "id": 2
+# CHECK-NOT: "uri": "file://{{.*}}/foo.h"
+# CHECK: "uri": "file://{{.*}}/foo.cpp"
+# CHECK-NOT: "uri": "file://{{.*}}/foo.h"
