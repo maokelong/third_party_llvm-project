@@ -131,7 +131,7 @@ The store is a directory, not a single large file:
 store/
   manifest.json
   definition/
-    index.riff
+    index.def
   search/
     dex-symbols.bin
     dex-postings.bin
@@ -152,11 +152,13 @@ store/
 - symbol count, ref count, relation count;
 - checksums for store files.
 
-The first-phase `definition/` section is mandatory and intentionally
-symbols-only. `refs` and `relations` are recorded as zero for that layer. The
-`search/` section is optional for early milestones, but should become the
-default once Dex serialization is stable. The `shards/` section is optional and
-can be used for incremental rebuilds and debuggability.
+The first-phase `definition/` section is mandatory and intentionally stores only
+definition-bearing symbol locations. Its payload is the incompatible compact
+`clangd-definition-locations-v1` format, not the legacy RIFF index format.
+`refs` and `relations` are recorded as zero for that layer. The `search/`
+section is optional for early milestones, but should become the default once Dex
+serialization is stable. The `shards/` section is optional and can be used for
+incremental rebuilds and debuggability.
 
 `clangd` must reject a first-phase manifest that declares nonzero refs or
 relations, and must reject a payload whose symbol count differs from the
@@ -208,7 +210,7 @@ In the first phase it owns this offline work:
 
 - running static indexing for TUs;
 - merging duplicate symbols;
-- writing a symbols-only definition-ready layer for low-latency lookup;
+- writing a compact definition-ready layer for low-latency lookup;
 - writing manifest and data files atomically.
 
 Later phases may add refs/relations collection and search-ready Dex data to the
@@ -218,7 +220,7 @@ same store, but those are intentionally not part of the first-phase
 `clangd` gains an external index kind for the store. On startup it:
 
 1. validates the manifest;
-2. synchronously loads the symbols-only definition-ready layer;
+2. synchronously loads the compact definition-ready layer;
 3. exposes lookup behavior for definition queries;
 4. reports readiness in logs and trace events.
 

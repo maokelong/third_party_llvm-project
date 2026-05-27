@@ -61,12 +61,15 @@ void writeManifest(llvm::StringRef StorePath, llvm::StringRef Manifest) {
   OS << Manifest;
 }
 
-std::string manifestWithDefinitionPath(llvm::StringRef Path) {
+std::string manifestWithDefinition(llvm::StringRef Path,
+                                   llvm::StringRef Encoding) {
   return R"json({
     "format": "clangd-prebuilt-index-store",
     "version": 1,
     "definition": {
-      "encoding": "riff-index-file-v17",
+      "encoding": ")json" +
+         Encoding.str() +
+         R"json(",
       "path": ")json" +
          Path.str() +
          R"json("
@@ -75,6 +78,10 @@ std::string manifestWithDefinitionPath(llvm::StringRef Path) {
     "refs": 0,
     "relations": 0
   })json";
+}
+
+std::string manifestWithDefinitionPath(llvm::StringRef Path) {
+  return manifestWithDefinition(Path, "clangd-definition-locations-v1");
 }
 
 class TempStore {
@@ -123,6 +130,21 @@ IndexFileIn sampleIndex() {
   Data.Symbols = std::move(Symbols).build();
   Data.Refs = std::move(Refs).build();
   Data.Relations = std::move(Relations).build();
+  return Data;
+}
+
+IndexFileIn sampleIndexWithDeclarationOnlySymbol() {
+  IndexFileIn Data = sampleIndex();
+
+  SymbolSlab::Builder Symbols;
+  for (const Symbol &S : *Data.Symbols)
+    Symbols.insert(S);
+
+  Symbol DeclOnly = func("ns::declOnly");
+  DeclOnly.CanonicalDeclaration = loc("file:///project/decl_only.h", 4, 8, 16);
+  Symbols.insert(DeclOnly);
+
+  Data.Symbols = std::move(Symbols).build();
   return Data;
 }
 
@@ -181,11 +203,36 @@ TEST(PrebuiltIndexStoreTest, WritesAndReadsManifestMetadata) {
   auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
   ASSERT_TRUE(bool(Metadata)) << llvm::toString(Metadata.takeError());
   EXPECT_EQ(Metadata->FormatVersion, 1u);
-  EXPECT_EQ(Metadata->DefinitionEncoding, "riff-index-file-v17");
-  EXPECT_EQ(Metadata->DefinitionPath, "definition/index.riff");
+  EXPECT_EQ(Metadata->DefinitionEncoding, "clangd-definition-locations-v1");
+  EXPECT_EQ(Metadata->DefinitionPath, "definition/index.def");
   EXPECT_EQ(Metadata->SymbolCount, 3u);
   EXPECT_EQ(Metadata->RefCount, 0u);
   EXPECT_EQ(Metadata->RelationCount, 0u);
+  EXPECT_TRUE(
+      llvm::sys::fs::exists(pathInStore(Store.str(), "definition/index.def")));
+  EXPECT_FALSE(
+      llvm::sys::fs::exists(pathInStore(Store.str(), "definition/index.riff")));
+}
+
+TEST(PrebuiltIndexStoreTest, WritesOnlySymbolsWithDefinitions) {
+  TempStore Store;
+  IndexFileIn Data = sampleIndexWithDeclarationOnlySymbol();
+  SymbolID DeclOnlyID = func("ns::declOnly").ID;
+
+  assertNoError(writePrebuiltIndexStore(Store.str(), Data));
+
+  auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
+  ASSERT_TRUE(bool(Metadata)) << llvm::toString(Metadata.takeError());
+  EXPECT_EQ(Metadata->SymbolCount, 3u);
+
+  auto Loaded = loadPrebuiltIndexStore(Store.str(), SymbolOrigin::Static);
+  ASSERT_TRUE(Loaded);
+
+  LookupRequest Lookup;
+  Lookup.IDs.insert(DeclOnlyID);
+  std::vector<Symbol> FoundSymbols;
+  Loaded->lookup(Lookup, [&](const Symbol &S) { FoundSymbols.push_back(S); });
+  EXPECT_THAT(FoundSymbols, IsEmpty());
 }
 
 TEST(PrebuiltIndexStoreTest, MissingManifestIsRejected) {
@@ -214,9 +261,10 @@ TEST(PrebuiltIndexStoreTest, RejectsInvalidWriteInputs) {
 
 TEST(PrebuiltIndexStoreTest, RejectsUnexpectedDefinitionPaths) {
   const char *Paths[] = {
-      "/tmp/index.riff",
-      "../definition/index.riff",
-      "other/index.riff",
+      "/tmp/index.def",
+      "../definition/index.def",
+      "definition/index.riff",
+      "other/index.def",
   };
   for (llvm::StringRef Path : Paths) {
     TempStore Store;
@@ -226,14 +274,22 @@ TEST(PrebuiltIndexStoreTest, RejectsUnexpectedDefinitionPaths) {
   }
 }
 
+TEST(PrebuiltIndexStoreTest, RejectsUnsupportedDefinitionEncoding) {
+  TempStore Store;
+  writeManifest(Store.str(), manifestWithDefinition("definition/index.def",
+                                                    "riff-index-file-v17"));
+  auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
+  EXPECT_ERROR(Metadata);
+}
+
 TEST(PrebuiltIndexStoreTest, RejectsInvalidManifestCounts) {
   const char *Manifests[] = {
       R"json({
         "format": "clangd-prebuilt-index-store",
         "version": 1,
         "definition": {
-          "encoding": "riff-index-file-v17",
-          "path": "definition/index.riff"
+          "encoding": "clangd-definition-locations-v1",
+          "path": "definition/index.def"
         },
         "refs": 1,
         "relations": 1
@@ -242,8 +298,8 @@ TEST(PrebuiltIndexStoreTest, RejectsInvalidManifestCounts) {
         "format": "clangd-prebuilt-index-store",
         "version": 1,
         "definition": {
-          "encoding": "riff-index-file-v17",
-          "path": "definition/index.riff"
+          "encoding": "clangd-definition-locations-v1",
+          "path": "definition/index.def"
         },
         "symbols": 3,
         "refs": -1,
@@ -253,8 +309,8 @@ TEST(PrebuiltIndexStoreTest, RejectsInvalidManifestCounts) {
         "format": "clangd-prebuilt-index-store",
         "version": 1,
         "definition": {
-          "encoding": "riff-index-file-v17",
-          "path": "definition/index.riff"
+          "encoding": "clangd-definition-locations-v1",
+          "path": "definition/index.def"
         },
         "symbols": 3,
         "refs": 1,
@@ -275,8 +331,8 @@ TEST(PrebuiltIndexStoreTest, RejectsUnsupportedNonzeroDefinitionCounts) {
         "format": "clangd-prebuilt-index-store",
         "version": 1,
         "definition": {
-          "encoding": "riff-index-file-v17",
-          "path": "definition/index.riff"
+          "encoding": "clangd-definition-locations-v1",
+          "path": "definition/index.def"
         },
         "symbols": 3,
         "refs": 1,
@@ -286,8 +342,8 @@ TEST(PrebuiltIndexStoreTest, RejectsUnsupportedNonzeroDefinitionCounts) {
         "format": "clangd-prebuilt-index-store",
         "version": 1,
         "definition": {
-          "encoding": "riff-index-file-v17",
-          "path": "definition/index.riff"
+          "encoding": "clangd-definition-locations-v1",
+          "path": "definition/index.def"
         },
         "symbols": 3,
         "refs": 0,
@@ -310,8 +366,8 @@ TEST(PrebuiltIndexStoreTest, LoadRejectsManifestPayloadSymbolCountMismatch) {
     "format": "clangd-prebuilt-index-store",
     "version": 1,
     "definition": {
-      "encoding": "riff-index-file-v17",
-      "path": "definition/index.riff"
+      "encoding": "clangd-definition-locations-v1",
+      "path": "definition/index.def"
     },
     "symbols": 2,
     "refs": 0,
@@ -324,7 +380,20 @@ TEST(PrebuiltIndexStoreTest, LoadRejectsManifestPayloadSymbolCountMismatch) {
 TEST(PrebuiltIndexStoreTest, LoadReturnsNullForMissingDefinitionPayload) {
   TempStore Store;
   writeManifest(Store.str(),
-                manifestWithDefinitionPath("definition/index.riff"));
+                manifestWithDefinitionPath("definition/index.def"));
+  EXPECT_FALSE(loadPrebuiltIndexStore(Store.str(), SymbolOrigin::Static));
+}
+
+TEST(PrebuiltIndexStoreTest, LoadRejectsCorruptDefinitionPayload) {
+  TempStore Store;
+  assertNoError(writePrebuiltIndexStore(Store.str(), sampleIndex()));
+
+  std::error_code EC;
+  llvm::raw_fd_ostream OS(pathInStore(Store.str(), "definition/index.def"), EC);
+  ASSERT_FALSE(EC) << EC.message();
+  OS << "not a compact definition payload";
+  OS.close();
+
   EXPECT_FALSE(loadPrebuiltIndexStore(Store.str(), SymbolOrigin::Static));
 }
 
@@ -333,9 +402,9 @@ TEST(PrebuiltIndexStoreTest, FailedRewriteRemovesExistingManifest) {
   assertNoError(writePrebuiltIndexStore(Store.str(), sampleIndex()));
 
   EXPECT_FALSE(
-      llvm::sys::fs::remove(pathInStore(Store.str(), "definition/index.riff")));
+      llvm::sys::fs::remove(pathInStore(Store.str(), "definition/index.def")));
   EXPECT_FALSE(llvm::sys::fs::create_directory(
-      pathInStore(Store.str(), "definition/index.riff")));
+      pathInStore(Store.str(), "definition/index.def")));
 
   expectError(writePrebuiltIndexStore(Store.str(), sampleIndex()));
   EXPECT_FALSE(

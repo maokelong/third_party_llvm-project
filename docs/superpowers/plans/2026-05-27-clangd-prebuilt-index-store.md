@@ -4,16 +4,17 @@
 
 **Goal:** Build a first-phase Prebuilt Index Store workflow where `clangd-indexer` produces a directory store and local `clangd` loads the definition-ready layer synchronously, so go-to-definition can return implementation locations without waiting for Dex construction.
 
-**Architecture:** Add a small `index/PrebuiltIndexStore` API in `clangDaemon`, backed initially by a store manifest plus a symbols-only definition RIFF payload loaded into a lookup-only `SymbolIndex`. Wire the same API into `clangd-indexer --index-store=<dir>` and `clangd --index-store=<dir>`, then validate the OpenHarmony `Schedule` lookup before increasing sample size. `clangd-index-server` remains out of scope for this phase.
+**Architecture:** Add a small `index/PrebuiltIndexStore` API in `clangDaemon`, backed initially by a store manifest plus a compact definition-location payload loaded into a lookup-only `SymbolIndex`. Wire the same API into `clangd-indexer --index-store=<dir>` and `clangd --index-store=<dir>`, then validate the OpenHarmony `Schedule` lookup before increasing sample size. `clangd-index-server` remains out of scope for this phase.
 
 **Tech Stack:** C++17, LLVM support libraries, clangd index slabs, LLVM lit, clangd unit tests, Ninja/CMake.
 
 **Implementation note:** this plan was written before the performance pass. The
 final first-phase implementation intentionally differs from some embedded code
-snippets below: the prebuilt store writes only symbols to
-`definition/index.riff`, records `refs=0` and `relations=0`, loads a private
-lookup-only `SymbolIndex`, and rejects manifests whose counts do not match the
-payload. The source files are authoritative for implementation details.
+snippets below: the prebuilt store writes definition-bearing symbol locations to
+the compact `definition/index.def` payload, records `refs=0` and `relations=0`,
+loads a private lookup-only `SymbolIndex`, and rejects manifests whose counts do
+not match the payload. The source files are authoritative for implementation
+details.
 
 ---
 
@@ -25,10 +26,9 @@ payload. The source files are authoritative for implementation details.
 
 - Create `clang-tools-extra/clangd/index/PrebuiltIndexStore.cpp`
   - Writes `manifest.json` last.
-  - Writes a symbols-only `definition/index.riff` atomically using existing
-    `IndexFileOut`.
+  - Writes a compact `definition/index.def` payload atomically.
   - Reads and validates `manifest.json`.
-  - Loads `definition/index.riff` into a lookup-only `SymbolIndex` without Dex
+  - Loads `definition/index.def` into a lookup-only `SymbolIndex` without Dex
     or `MemIndex` construction.
 
 - Create `clang-tools-extra/clangd/unittests/PrebuiltIndexStoreTests.cpp`
@@ -286,7 +286,7 @@ TEST(PrebuiltIndexStoreTest, WritesAndReadsManifestMetadata) {
   auto Metadata = readPrebuiltIndexStoreMetadata(Store.str());
   ASSERT_TRUE(bool(Metadata)) << llvm::toString(Metadata.takeError());
   EXPECT_EQ(Metadata->FormatVersion, 1u);
-  EXPECT_EQ(Metadata->DefinitionEncoding, "riff-index-file-v17");
+  EXPECT_EQ(Metadata->DefinitionEncoding, "clangd-definition-locations-v1");
   EXPECT_EQ(Metadata->SymbolCount, 3u);
   EXPECT_EQ(Metadata->RefCount, 0u);
   EXPECT_EQ(Metadata->RelationCount, 0u);
@@ -404,11 +404,11 @@ Create `clang-tools-extra/clangd/index/PrebuiltIndexStore.cpp` with these
 current implementation requirements:
 
 - validate the manifest format, version, definition encoding, exact
-  `definition/index.riff` relative path, unsigned counts, `refs == 0`, and
+  `definition/index.def` relative path, unsigned counts, `refs == 0`, and
   `relations == 0`;
 - remove any existing manifest before rewriting the payload so failed rewrites
   fail closed;
-- write only `Data.Symbols` to `definition/index.riff`;
+- write only definition-bearing symbol locations to `definition/index.def`;
 - load the payload into a private lookup-only `SymbolIndex` backed by
   `SymbolSlab`;
 - reject payloads whose symbol count differs from the manifest;
@@ -485,7 +485,7 @@ Update `IndexerMain.cpp` so `--index-store` mode:
   falling back to legacy stdout;
 - disables reference counting and omits refs/relations callbacks before running
   the static indexing action;
-- writes the symbols-only store with `writePrebuiltIndexStore`;
+- writes the compact definition store with `writePrebuiltIndexStore`;
 - emits the legacy monolithic index to stdout only when `--index-store` was not
   specified.
 
@@ -504,7 +504,7 @@ rm -rf /tmp/clangd-prebuilt-store-smoke
   -- \
   -I/home/mkl/.config/superpowers/worktrees/llvm-project/clangd-index-load-redesign/clang-tools-extra/clangd/test/Inputs
 test -f /tmp/clangd-prebuilt-store-smoke/manifest.json
-test -f /tmp/clangd-prebuilt-store-smoke/definition/index.riff
+test -f /tmp/clangd-prebuilt-store-smoke/definition/index.def
 ```
 
 Expected: both `test -f` commands succeed and the indexer writes nothing to stdout except normal logs.
@@ -782,7 +782,7 @@ Expected:
 
 ```text
 /tmp/ohos-schedule.clangd-store/manifest.json
-/tmp/ohos-schedule.clangd-store/definition/index.riff
+/tmp/ohos-schedule.clangd-store/definition/index.def
 ```
 
 - [ ] **Step 3: Start clangd with the generated store and verbose logs**
@@ -1137,7 +1137,7 @@ The first-phase user flow is:
 Expected behavior:
 
 - Store generation is offline and may take time.
-- `clangd` synchronously loads the symbols-only definition-ready layer before
+- `clangd` synchronously loads the compact definition-ready layer before
   answering definition queries that need the external index.
 - The first `textDocument/definition` for the OpenHarmony `Schedule` call returns `n_async_work_callback.cpp:83`.
 - First-phase store data does not serve fuzzy search, refs, or relations; those
@@ -1149,7 +1149,7 @@ Expected behavior:
 ## Self-Review
 
 - Spec coverage:
-  - New directory store: Task 2 writes `manifest.json` and `definition/index.riff`.
+  - New directory store: Task 2 writes `manifest.json` and `definition/index.def`.
   - `clangd-indexer --index-store`: Task 3.
   - `clangd --index-store`: Task 4.
   - Synchronous definition-ready load: Task 4, Step 4.

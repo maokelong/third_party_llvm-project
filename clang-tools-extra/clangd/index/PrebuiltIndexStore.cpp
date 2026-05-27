@@ -8,6 +8,8 @@
 
 #include "index/PrebuiltIndexStore.h"
 #include "support/Logger.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
@@ -16,7 +18,10 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
+#include <limits>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace clang {
 namespace clangd {
@@ -24,8 +29,13 @@ namespace {
 
 constexpr unsigned StoreFormatVersion = 1;
 constexpr llvm::StringLiteral StoreFormatName("clangd-prebuilt-index-store");
-constexpr llvm::StringLiteral DefinitionEncoding("riff-index-file-v17");
-constexpr llvm::StringLiteral DefinitionRelativePath("definition/index.riff");
+constexpr llvm::StringLiteral
+    DefinitionEncoding("clangd-definition-locations-v1");
+constexpr llvm::StringLiteral DefinitionRelativePath("definition/index.def");
+constexpr llvm::StringLiteral DefinitionPayloadMagic("CLNGDDEF");
+constexpr uint32_t DefinitionPayloadVersion = 1;
+constexpr uint64_t DefinitionRecordSize =
+    SymbolID::RawSize + 6 * sizeof(uint32_t);
 
 llvm::Error storeError(llvm::Twine Message) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(), Message);
@@ -35,6 +45,238 @@ std::string pathInStore(llvm::StringRef StorePath, llvm::StringRef Relative) {
   llvm::SmallString<256> Result(StorePath);
   llvm::sys::path::append(Result, Relative);
   return Result.str().str();
+}
+
+void write32(uint32_t Value, llvm::raw_ostream &OS) {
+  char Buffer[sizeof(Value)];
+  llvm::support::endian::write32le(Buffer, Value);
+  OS.write(Buffer, sizeof(Buffer));
+}
+
+void write64(uint64_t Value, llvm::raw_ostream &OS) {
+  char Buffer[sizeof(Value)];
+  llvm::support::endian::write64le(Buffer, Value);
+  OS.write(Buffer, sizeof(Buffer));
+}
+
+class DefinitionPayloadReader {
+public:
+  explicit DefinitionPayloadReader(llvm::StringRef Data) : Rest(Data) {}
+
+  bool err() const { return Err; }
+  bool empty() const { return Rest.empty(); }
+  uint64_t remaining() const { return Rest.size(); }
+
+  llvm::StringRef consume(size_t Size) {
+    if (Size > Rest.size()) {
+      Err = true;
+      return "";
+    }
+    llvm::StringRef Result = Rest.take_front(Size);
+    Rest = Rest.drop_front(Size);
+    return Result;
+  }
+
+  uint32_t consume32() {
+    llvm::StringRef Bytes = consume(sizeof(uint32_t));
+    if (Err)
+      return 0;
+    return llvm::support::endian::read32le(Bytes.data());
+  }
+
+  uint64_t consume64() {
+    llvm::StringRef Bytes = consume(sizeof(uint64_t));
+    if (Err)
+      return 0;
+    return llvm::support::endian::read64le(Bytes.data());
+  }
+
+private:
+  llvm::StringRef Rest;
+  bool Err = false;
+};
+
+SymbolLocation::Position positionFromRep(uint32_t Rep) {
+  SymbolLocation::Position Result;
+  Result.setLine(Rep >> SymbolLocation::Position::ColumnBits);
+  Result.setColumn(Rep & SymbolLocation::Position::MaxColumn);
+  return Result;
+}
+
+llvm::Expected<SymbolLocation>
+readLocation(DefinitionPayloadReader &Reader,
+             llvm::ArrayRef<std::string> FileURIs) {
+  uint32_t FileURIIndex = Reader.consume32();
+  uint32_t Start = Reader.consume32();
+  uint32_t End = Reader.consume32();
+  if (Reader.err())
+    return storeError("prebuilt index store definition payload is truncated");
+  if (FileURIIndex >= FileURIs.size())
+    return storeError(
+        "prebuilt index store definition payload has an invalid URI index");
+
+  SymbolLocation Result;
+  Result.FileURI = FileURIs[FileURIIndex].c_str();
+  Result.Start = positionFromRep(Start);
+  Result.End = positionFromRep(End);
+  return Result;
+}
+
+struct DefinitionPayloadData {
+  std::vector<const Symbol *> Symbols;
+  std::vector<std::string> FileURIs;
+  llvm::StringMap<uint32_t> FileURIIndexes;
+
+  llvm::Error internFileURI(llvm::StringRef FileURI) {
+    if (FileURI.size() > std::numeric_limits<uint32_t>::max())
+      return storeError("prebuilt index store definition URI is too large");
+    if (FileURIIndexes.find(FileURI) != FileURIIndexes.end())
+      return llvm::Error::success();
+    if (FileURIs.size() == std::numeric_limits<uint32_t>::max())
+      return storeError("prebuilt index store definition URI table is too "
+                        "large");
+    uint32_t Index = FileURIs.size();
+    FileURIIndexes.try_emplace(FileURI, Index);
+    FileURIs.push_back(FileURI.str());
+    return llvm::Error::success();
+  }
+
+  uint32_t fileURIIndex(const char *FileURI) const {
+    auto It = FileURIIndexes.find(FileURI ? llvm::StringRef(FileURI) : "");
+    assert(It != FileURIIndexes.end());
+    return It->second;
+  }
+};
+
+llvm::Expected<DefinitionPayloadData>
+collectDefinitionPayloadData(const SymbolSlab &Symbols) {
+  DefinitionPayloadData Result;
+  if (auto Err = Result.internFileURI(""))
+    return std::move(Err);
+
+  for (const Symbol &S : Symbols) {
+    if (!S.Definition)
+      continue;
+    Result.Symbols.push_back(&S);
+    if (auto Err = Result.internFileURI(S.CanonicalDeclaration.FileURI))
+      return std::move(Err);
+    if (auto Err = Result.internFileURI(S.Definition.FileURI))
+      return std::move(Err);
+  }
+  return std::move(Result);
+}
+
+void writeLocation(const SymbolLocation &Location,
+                   const DefinitionPayloadData &Data, llvm::raw_ostream &OS) {
+  write32(Data.fileURIIndex(Location.FileURI), OS);
+  write32(Location.Start.rep(), OS);
+  write32(Location.End.rep(), OS);
+}
+
+void writeDefinitionPayload(const DefinitionPayloadData &Data,
+                            llvm::raw_ostream &OS) {
+  OS << DefinitionPayloadMagic;
+  write32(DefinitionPayloadVersion, OS);
+  write64(Data.Symbols.size(), OS);
+  write32(Data.FileURIs.size(), OS);
+
+  for (llvm::StringRef FileURI : Data.FileURIs) {
+    write32(FileURI.size(), OS);
+    OS << FileURI;
+  }
+
+  for (const Symbol *S : Data.Symbols) {
+    OS << S->ID.raw();
+    writeLocation(S->CanonicalDeclaration, Data, OS);
+    writeLocation(S->Definition, Data, OS);
+  }
+}
+
+llvm::Expected<SymbolSlab> readDefinitionPayload(llvm::StringRef Data,
+                                                 SymbolOrigin Origin,
+                                                 uint64_t ExpectedSymbols) {
+  DefinitionPayloadReader Reader(Data);
+  if (Reader.consume(DefinitionPayloadMagic.size()) != DefinitionPayloadMagic)
+    return storeError("prebuilt index store definition payload has an invalid "
+                      "magic");
+
+  uint32_t Version = Reader.consume32();
+  if (Reader.err())
+    return storeError("prebuilt index store definition payload is truncated");
+  if (Version != DefinitionPayloadVersion)
+    return storeError("prebuilt index store definition payload has an "
+                      "unsupported version");
+
+  uint64_t PayloadSymbols = Reader.consume64();
+  if (Reader.err())
+    return storeError("prebuilt index store definition payload is truncated");
+  if (PayloadSymbols != ExpectedSymbols)
+    return storeError(
+        llvm::formatv("prebuilt index store definition payload symbol count "
+                      "mismatch: manifest has {0}, payload has {1}",
+                      ExpectedSymbols, PayloadSymbols));
+
+  uint32_t FileURICount = Reader.consume32();
+  if (Reader.err())
+    return storeError("prebuilt index store definition payload is truncated");
+  if (FileURICount == 0)
+    return storeError(
+        "prebuilt index store definition payload has no URI table");
+  if (FileURICount > Reader.remaining() / sizeof(uint32_t))
+    return storeError("prebuilt index store definition payload URI table is "
+                      "truncated");
+
+  std::vector<std::string> FileURIs;
+  FileURIs.reserve(FileURICount);
+  for (uint32_t I = 0; I < FileURICount; ++I) {
+    uint32_t Size = Reader.consume32();
+    llvm::StringRef FileURI = Reader.consume(Size);
+    if (Reader.err())
+      return storeError("prebuilt index store definition payload URI table is "
+                        "truncated");
+    FileURIs.push_back(FileURI.str());
+  }
+  if (!FileURIs.front().empty())
+    return storeError(
+        "prebuilt index store definition payload has an invalid URI table");
+
+  if (PayloadSymbols > Reader.remaining() / DefinitionRecordSize)
+    return storeError(
+        "prebuilt index store definition payload records are truncated");
+
+  SymbolSlab::Builder Symbols;
+  for (uint64_t I = 0; I < PayloadSymbols; ++I) {
+    Symbol S;
+    S.ID = SymbolID::fromRaw(Reader.consume(SymbolID::RawSize));
+    auto Declaration = readLocation(Reader, FileURIs);
+    if (!Declaration)
+      return Declaration.takeError();
+    auto Definition = readLocation(Reader, FileURIs);
+    if (!Definition)
+      return Definition.takeError();
+    if (!*Definition)
+      return storeError("prebuilt index store definition payload contains a "
+                        "symbol without a definition");
+
+    S.CanonicalDeclaration = *Declaration;
+    S.Definition = *Definition;
+    S.Origin = Origin;
+    Symbols.insert(S);
+  }
+  if (Reader.err())
+    return storeError("prebuilt index store definition payload is truncated");
+  if (!Reader.empty())
+    return storeError(
+        "prebuilt index store definition payload has trailing data");
+
+  SymbolSlab Slab = std::move(Symbols).build();
+  if (Slab.size() != ExpectedSymbols)
+    return storeError(
+        llvm::formatv("prebuilt index store definition payload symbol count "
+                      "mismatch after deduplication: manifest has {0}, "
+                      "payload has {1}",
+                      ExpectedSymbols, Slab.size()));
+  return Slab;
 }
 
 llvm::Expected<uint64_t> getCount(const llvm::json::Object &Manifest,
@@ -185,25 +427,15 @@ std::unique_ptr<SymbolIndex> loadDefinitionOnlyIndex(llvm::StringRef Path,
     return nullptr;
   }
 
-  auto Parsed = readIndexFile(Buffer->get()->getBuffer(), Origin);
-  if (!Parsed) {
-    elog("Bad definition-ready index file: {0}", Parsed.takeError());
-    return nullptr;
-  }
-  if (!Parsed->Symbols) {
-    elog("Definition-ready index file has no symbols: {0}", Path);
-    return nullptr;
-  }
-  if (Parsed->Symbols->size() != ExpectedSymbols) {
-    elog("Definition-ready index symbol count mismatch in {0}: manifest has "
-         "{1}, payload has {2}",
-         Path, ExpectedSymbols, Parsed->Symbols->size());
+  auto Symbols = readDefinitionPayload(Buffer->get()->getBuffer(), Origin,
+                                       ExpectedSymbols);
+  if (!Symbols) {
+    elog("Bad definition-ready index file: {0}", Symbols.takeError());
     return nullptr;
   }
 
-  auto SymbolCount = Parsed->Symbols->size();
-  auto Index =
-      std::make_unique<DefinitionOnlyIndex>(std::move(*Parsed->Symbols));
+  auto SymbolCount = Symbols->size();
+  auto Index = std::make_unique<DefinitionOnlyIndex>(std::move(*Symbols));
   vlog("Loaded lookup-only index from {0} with estimated memory usage {1} "
        "bytes\n  - number of symbols: {2}",
        Path, Index->estimateMemoryUsage(), SymbolCount);
@@ -229,21 +461,21 @@ llvm::Error writePrebuiltIndexStore(llvm::StringRef StorePath,
   if (auto EC = llvm::sys::fs::remove(ManifestPath))
     return llvm::errorCodeToError(EC);
 
-  IndexFileOut Out;
-  Out.Symbols = Data.Symbols.getPointer();
-  Out.Format = IndexFileFormat::RIFF;
+  auto PayloadData = collectDefinitionPayloadData(*Data.Symbols);
+  if (!PayloadData)
+    return PayloadData.takeError();
 
   auto DefinitionPath = pathInStore(StorePath, DefinitionRelativePath);
-  if (auto Err = llvm::writeFileAtomically(DefinitionPath + ".tmp.%%%%%%%%",
-                                           DefinitionPath,
-                                           [&Out](llvm::raw_ostream &OS) {
-                                             OS << Out;
-                                             return llvm::Error::success();
-                                           }))
+  if (auto Err = llvm::writeFileAtomically(
+          DefinitionPath + ".tmp.%%%%%%%%", DefinitionPath,
+          [&PayloadData](llvm::raw_ostream &OS) {
+            writeDefinitionPayload(*PayloadData, OS);
+            return llvm::Error::success();
+          }))
     return Err;
 
   return llvm::writeFileAtomically(ManifestPath + ".tmp.%%%%%%%%", ManifestPath,
-                                   manifestText(Data.Symbols->size()));
+                                   manifestText(PayloadData->Symbols.size()));
 }
 
 llvm::Expected<PrebuiltIndexStoreMetadata>
